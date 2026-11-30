@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -116,6 +117,14 @@ func runSwitch() {
 	signal.Notify(c, os.Interrupt)
 
 	lastMode := unknown
+	// Last sensor error logged, so a persistent failure is reported only once.
+	lastError := ""
+	logError := func(err error) {
+		if err.Error() != lastError {
+			lastError = err.Error()
+			fmt.Printf("failed to read accelerometer: %s\n", lastError)
+		}
+	}
 	// Non-nil while we hold an exclusive grab on the optical pointer.
 	var pointer *evdev.InputDevice
 exit:
@@ -126,11 +135,13 @@ exit:
 		case <-time.After(interval):
 			disp, err := readDisplayAccel()
 			if err != nil {
+				logError(err)
 				break
 			}
 
 			base, err := readBaseAccel()
 			if err != nil {
+				logError(err)
 				break
 			}
 
@@ -170,13 +181,32 @@ exit:
 }
 
 func readDisplayAccel() (r accelerometer, err error) {
-	return readAccel("/sys/bus/iio/devices/iio:device0")
+	return readAccelByLabel("accel-display")
 }
 
 func readBaseAccel() (r accelerometer, err error) {
-	r, err = readAccel("/sys/bus/iio/devices/iio:device1")
+	r, err = readAccelByLabel("accel-base")
 	// The base sensor's mount matrix swaps X and Y.
 	r.x, r.y = r.y, r.x
+	return
+}
+
+// readAccelByLabel finds a sensor by its IIO label, since device numbers
+// depend on the order in which the drivers load.
+func readAccelByLabel(label string) (r accelerometer, err error) {
+	paths, err := filepath.Glob("/sys/bus/iio/devices/iio:device*")
+	if err != nil {
+		return
+	}
+
+	for _, path := range paths {
+		b, err := os.ReadFile(path + "/label")
+		if err == nil && strings.TrimSpace(string(b)) == label {
+			return readAccel(path)
+		}
+	}
+
+	err = fmt.Errorf("no IIO device labelled %q", label)
 	return
 }
 
