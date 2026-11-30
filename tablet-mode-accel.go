@@ -18,6 +18,10 @@ import (
 
 const interval = 1 * time.Second
 
+// Built-in optical pointer, which libinput treats as an ordinary mouse and so
+// leaves enabled in tablet mode.
+const pointerName = "SINO WEALTH USB OFN PADD"
+
 type accelerometer struct {
 	x float64
 	y float64
@@ -112,6 +116,8 @@ func runSwitch() {
 	signal.Notify(c, os.Interrupt)
 
 	lastMode := unknown
+	// Non-nil while we hold an exclusive grab on the optical pointer.
+	var pointer *evdev.InputDevice
 exit:
 	for {
 		select {
@@ -136,7 +142,7 @@ exit:
 			hingeAngle := hingeAngle(disp, base, lidClosed())
 
 			mode := tabletMode(hingeAngle)
-			if lastMode != mode {
+			if mode != unknown && lastMode != mode {
 				if mode == tablet {
 					fmt.Println("SW_TABLET_MODE 1")
 					writeSwTabletMode(dev, true)
@@ -145,6 +151,15 @@ exit:
 					writeSwTabletMode(dev, false)
 				}
 				lastMode = mode
+			}
+
+			// Retried every tick in case an earlier attempt failed.
+			if lastMode == tablet && pointer == nil {
+				pointer = grabPointer()
+			} else if lastMode == laptop && pointer != nil {
+				// Closing the device releases the grab.
+				pointer.Close()
+				pointer = nil
 			}
 		}
 	}
@@ -159,7 +174,10 @@ func readDisplayAccel() (r accelerometer, err error) {
 }
 
 func readBaseAccel() (r accelerometer, err error) {
-	return readAccel("/sys/bus/iio/devices/iio:device1")
+	r, err = readAccel("/sys/bus/iio/devices/iio:device1")
+	// The base sensor's mount matrix swaps X and Y.
+	r.x, r.y = r.y, r.x
+	return
 }
 
 func readAccel(iioPath string) (r accelerometer, err error) {
@@ -201,21 +219,12 @@ func hingeAxleAngle(disp accelerometer) float64 {
 }
 
 func hingeAngle(disp, base accelerometer, lidClosed bool) float64 {
-	angle := (math.Atan2(disp.z, disp.x) - math.Atan2(base.z, base.x)) * 180 / math.Pi
-	if angle < -180 {
-		angle += 360
-	}
-	if angle > 180 {
-		angle -= 360
-	}
-	angle += 180
-	// Handle the corner case: tablet is closed or bended by 360 deg.
-	// The calculated hinge angle may be wrapped around 0/360 deg.
-	// Here, check the lid state and normalize
+	// The display panel is natively portrait, so on this unit the hinge angle
+	// is base minus display: 180 deg when opened flat.
+	angle := (math.Atan2(base.z, base.x) - math.Atan2(disp.z, disp.x)) * 180 / math.Pi
+	angle = math.Mod(angle+720, 360)
 	if lidClosed {
 		angle = 0
-	} else if angle < 5 {
-		angle = 360
 	}
 	return angle
 }
@@ -236,15 +245,34 @@ func lidClosed() bool {
 	return ok && closed
 }
 
+// tabletMode returns unknown for angles where the current mode should be kept:
+// around the 190 deg threshold, and around 0/360 deg, where a fully folded
+// screen can read as slightly more than 0.
 func tabletMode(hingeAngle float64) int {
-	// If hinge axle is vertical
-	if hingeAngle < 0 {
-		return unknown
-	} else if hingeAngle < 190 {
+	switch {
+	case hingeAngle == 0: // lid closed
 		return laptop
-	} else {
+	case hingeAngle >= 30 && hingeAngle <= 180:
+		return laptop
+	case hingeAngle >= 200 && hingeAngle <= 330:
 		return tablet
+	default:
+		return unknown
 	}
+}
+
+func grabPointer() *evdev.InputDevice {
+	dev, err := evdev.OpenByName(pointerName)
+	if err != nil {
+		fmt.Printf("failed to open pointer: %s\n", err.Error())
+		return nil
+	}
+	if err := dev.Grab(); err != nil {
+		fmt.Printf("failed to grab pointer: %s\n", err.Error())
+		dev.Close()
+		return nil
+	}
+	return dev
 }
 
 func writeSwTabletMode(dev *evdev.InputDevice, on bool) error {
